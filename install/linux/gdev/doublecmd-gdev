@@ -1,0 +1,19 @@
+#!/bin/bash
+# Keep the distribution profile usable by the original Double Commander.
+set -eu
+root=${XDG_CONFIG_HOME:-"$HOME/.config"}
+profile="$root/doublecmd-gdev"
+if [[ ! -d $profile ]]; then
+    mkdir -p "$root"
+    temp=$(mktemp -d "$root/.doublecmd-gdev.XXXXXXXX")
+    trap 'rm -rf -- "$temp"' EXIT
+    for f in doublecmd.xml shortcuts.scf colors.json extassoc.xml highlighters.xml multiarc.ini tabs.xml favoritetabs.xml; do
+        if [[ -f "$root/doublecmd/$f" ]]; then
+            cp -- "$root/doublecmd/$f" "$temp/"
+        fi
+    done
+    mv -nT -- "$temp" "$profile"
+    if [[ -d $temp ]]; then rm -rf -- "$temp"; fi
+    trap - EXIT
+fi
+exec /usr/lib/doublecmd-gdev/doublecmd --config-dir="$profile" "$@"
