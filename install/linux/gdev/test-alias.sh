@@ -20,7 +20,7 @@ set -euo pipefail
 export LC_ALL=C.UTF-8
 "$1" --config-dir="$HOME/config/doublecmd" "$2" "$3" >log 2>&1 &
 pid=$!
-trap 'kill "$pid" 2>/dev/null || :; tail -4 log' EXIT
+trap 'kill "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :' EXIT
 sleep 1.5
 w=$(xdotool search --onlyvisible --pid "$pid" | tail -1)
 xdotool windowmove "$w" 0 0 windowsize "$w" 1050 700 windowfocus "$w"
