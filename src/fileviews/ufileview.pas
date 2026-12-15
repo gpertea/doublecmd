@@ -3448,14 +3448,22 @@ end;
 procedure TFileView.FileSourceEventListener(var params: TFileSourceEventParams);
 
   procedure handleReload;
+  {$IFNDEF LINUX}
   var
     NoWatcher: Boolean;
+  {$ENDIF}
   begin
+    {$IFDEF LINUX}
+    // Honour explicit file-source refreshes even when inotify is enabled.
+    // Reload filters unrelated paths and coalesces overlapping requests.
+    Reload(params.paths);
+    {$ELSE}
     // Reload file view but only if the file source is currently viewed
     // and FileSourceWatcher is not being used.
     NoWatcher:= not (WatcherActive and
                      FileSource.GetWatcher.canWatch(params.paths));
     if (NoWatcher or FlatView) then Reload(params.paths);
+    {$ENDIF}
   end;
 
   procedure handleRelocation;

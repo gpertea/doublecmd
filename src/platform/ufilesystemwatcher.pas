@@ -212,6 +212,7 @@ type
     {$ENDIF}
     {$IF DEFINED(LINUX)}
     FEventPipe: TFilDes;
+    FEventWD: cint;
     {$ENDIF}
     FCurrentEventData: TFSWatcherEventData;
     FFinished: Boolean;
@@ -222,6 +223,9 @@ type
     {$ENDIF}
     {$IF DEFINED(DARWIN)}
     procedure handleFSEvent(event:TDarwinFSWatchEvent);
+    {$ENDIF}
+    {$IFDEF LINUX}
+    procedure ReleaseWatchDescriptor(Watch: TOSWatch);
     {$ENDIF}
     procedure DoWatcherEvent;
     function GetWatchersCount: Integer;
@@ -675,7 +679,7 @@ const
   // The 'name' field is always padded up to multiple of 16 bytes with NULLs.
   buffer_size = (sizeof(inotify_event) + MAX_PATH) * 8;
 var
-  bytes_to_parse, p, k, i: Integer;
+  bytes_to_parse, p, k: Integer;
   buf: PChar = nil;
   ev, v: pinotify_event;
   fds: array[0..1] of tpollfd;
@@ -736,93 +740,79 @@ begin
         DCDebug('FSWatcher: Read event, mask %s, name %s', [HexStr(ev^.mask, 8), StrPas(PChar(@ev^.name))]);
         {$ENDIF};
 
-        for i := 0 to FOSWatchers.Count - 1 do
+        // Decode each event once. Resolve its aliases under the lock on
+        // the main thread, where the watch list can be safely traversed.
+        if (ev^.mask and (IN_IGNORED or IN_Q_OVERFLOW)) = 0 then
         begin
-          if ev^.wd = FOSWatchers[i].Handle then
+          FEventWD := ev^.wd;
+          with FCurrentEventData do
           begin
-            with FCurrentEventData do
-            begin
-              Path := FOSWatchers[i].WatchPath;
-              FileName := StrPas(PChar(@ev^.name));
-              NewFileName := EmptyStr;
+            FileName := StrPas(PChar(@ev^.name));
+            NewFileName := EmptyStr;
 
-              // IN_MOVED_FROM is converted to FileDelete.
-              // IN_MOVED_TO is converted to FileCreate.
-              // There is no guarantee we will receive as sequence of
-              // IN_MOVED_FROM, IN_MOVED_TO as the events are only sent
-              // if the source and destination directories respectively
-              // are being watched.
+            // IN_MOVED_FROM is converted to FileDelete.
+            // IN_MOVED_TO is converted to FileCreate.
+            // There is no guarantee we will receive as sequence of
+            // IN_MOVED_FROM, IN_MOVED_TO as the events are only sent
+            // if the source and destination directories respectively
+            // are being watched.
 
-              if (ev^.mask and (IN_IGNORED or
-                                IN_Q_OVERFLOW)) <> 0 then
+            if (ev^.mask and (IN_ACCESS or
+                                   IN_MODIFY or
+                                   IN_ATTRIB or
+                                   IN_CLOSE or
+                                   IN_OPEN or
+                                   IN_CLOSE_WRITE or
+                                   IN_CLOSE_NOWRITE)) <> 0 then
+              begin
+                EventType := fswFileChanged;
+              end
+            else if (ev^.mask and IN_CREATE) <> 0 then
+              begin
+                EventType := fswFileCreated;
+              end
+            else if (ev^.mask and IN_DELETE) <> 0 then
+              begin
+                EventType := fswFileDeleted;
+              end
+            else if (ev^.mask and IN_MOVED_FROM) <> 0 then
+              begin
+                EventType := fswFileDeleted;
+                // Try to find related event
+                k := p + sizeof(inotify_event) + ev^.len;
+                while (k < bytes_to_parse) do
                 begin
-                  // Ignore this event.
-                  Break;
-                end
-              else if (ev^.mask and (IN_ACCESS or
-                                     IN_MODIFY or
-                                     IN_ATTRIB or
-                                     IN_CLOSE or
-                                     IN_OPEN or
-                                     IN_CLOSE_WRITE or
-                                     IN_CLOSE_NOWRITE)) <> 0 then
-                begin
-                  EventType := fswFileChanged;
-                end
-              else if (ev^.mask and IN_CREATE) <> 0 then
-                begin
-                  EventType := fswFileCreated;
-                end
-              else if (ev^.mask and IN_DELETE) <> 0 then
-                begin
-                  EventType := fswFileDeleted;
-                end
-              else if (ev^.mask and IN_MOVED_FROM) <> 0 then
-                begin
-                  EventType := fswFileDeleted;
-                  // Try to find related event
-                  k := p + sizeof(inotify_event) + ev^.len;
-                  while (k < bytes_to_parse) do
+                  v := pinotify_event(buf + k);
+                  if (v^.mask and IN_MOVED_TO) <> 0 then
                   begin
-                    v := pinotify_event(buf + k);
-                    if (v^.mask and IN_MOVED_TO) <> 0 then
+                    // Same cookie and path
+                    if (v^.cookie = ev^.cookie) and (v^.wd = ev^.wd) then
                     begin
-                      // Same cookie and path
-                      if (v^.cookie = ev^.cookie) and (v^.wd = ev^.wd) then
-                      begin
-                        v^.mask := IN_IGNORED;
-                        EventType := fswFileRenamed;
-                        NewFileName := StrPas(PChar(@v^.name));
-                        Break;
-                      end;
+                      v^.mask := IN_IGNORED;
+                      EventType := fswFileRenamed;
+                      NewFileName := StrPas(PChar(@v^.name));
+                      Break;
                     end;
-                    k := k + sizeof(inotify_event) + v^.len;
                   end;
-                end
-              else if (ev^.mask and IN_MOVED_TO) <> 0 then
-                begin
-                  EventType := fswFileCreated
-                end
-              else if (ev^.mask and (IN_DELETE_SELF or
-                                     IN_MOVE_SELF)) <> 0 then
-                begin
-                  // Watched file/directory was deleted or moved.
-                  EventType := fswSelfDeleted;
-                end
-              else begin
-                EventType := fswUnknownChange;
-              end;
-              {$IFDEF DEBUG_WATCHER}
-              DCDebug('FSWatcher: Send event, Path %s, FileName %s, EventType %d', [Path, FileName, EventType]);
-              {$ENDIF};
+                  k := k + sizeof(inotify_event) + v^.len;
+                end;
+              end
+            else if (ev^.mask and IN_MOVED_TO) <> 0 then
+              begin
+                EventType := fswFileCreated
+              end
+            else if (ev^.mask and (IN_DELETE_SELF or
+                                   IN_MOVE_SELF)) <> 0 then
+              begin
+                // Watched file/directory was deleted or moved.
+                EventType := fswSelfDeleted;
+              end
+            else begin
+              EventType := fswUnknownChange;
             end;
-
-            // call event handler
-            SyncDoWatcherEvent;
-
-            Break;
-          end; { if }
-        end; { for }
+          end;
+          SyncDoWatcherEvent;
+        end;
 
         p := p + sizeof(inotify_event) + ev^.len;
       end; { while }
@@ -940,21 +930,53 @@ end;
 procedure TFileSystemWatcherImpl.DoWatcherEvent;
 var
   i, j: Integer;
+  {$IFNDEF LINUX}
   AWatchPath: String;
+  {$ENDIF}
 begin
   if not Terminated then
   begin
+    {$IFNDEF LINUX}
     AWatchPath := FCurrentEventData.Path;
+    {$ENDIF}
     try
       FWatcherLock.Acquire;
       try
+        {$IFDEF LINUX}
+        // An fswSelfDeleted callback can remove the current watch.
+        for i := FOSWatchers.Count - 1 downto 0 do
+        {$ELSE}
         for i := 0 to FOSWatchers.Count - 1 do
+        {$ENDIF}
         begin
+          {$IFDEF LINUX}
+          if FOSWatchers[i].Handle = FEventWD then
+          {$ELSE}
           if FOSWatchers[i].WatchPath = AWatchPath then
+          {$ENDIF}
           begin
+            {$IFDEF LINUX}
+            // Each view expects the path it registered, even for a bind mount.
+            FCurrentEventData.Path := FOSWatchers[i].WatchPath;
+            {$IFDEF DEBUG_WATCHER}
+            DCDebug('FSWatcher: Send event, Path %s, FileName %s, EventType %d',
+                    [FCurrentEventData.Path, FCurrentEventData.FileName, FCurrentEventData.EventType]);
+            {$ENDIF}
+            for j := FOSWatchers[i].Observers.Count - 1 downto 0 do
+            {$ELSE}
             for j := 0 to FOSWatchers[i].Observers.Count - 1 do
+            {$ENDIF}
             begin
-              // TODO: Check filter.
+              {$IFDEF LINUX}
+              // IN_MASK_ADD preserves events requested through any alias.
+              with FOSWatchers[i].Observers[j] do
+                case FCurrentEventData.EventType of
+                  fswFileChanged:
+                    if not (wfAttributesChange in WatchFilter) then Continue;
+                  fswFileCreated, fswFileDeleted, fswFileRenamed:
+                    if not (wfFileNameChange in WatchFilter) then Continue;
+                end;
+              {$ENDIF}
 
               // Can be called under the lock because this function is run from
               // the main thread and the watcher thread is suspended anyway because
@@ -1000,7 +1022,9 @@ begin
               end;
             end;
 
+            {$IFNDEF LINUX}
             Break;
+            {$ENDIF}
           end; { if }
         end; { for }
       finally
@@ -1325,7 +1349,7 @@ var
 begin
   FWatcherLock.Acquire;
   try
-    for i := 0 to FOSWatchers.Count - 1 do
+    for i := FOSWatchers.Count - 1 downto 0 do
     begin
       RemoveObserverLocked(i, aWatcherEvent);
     end;
@@ -1400,6 +1424,11 @@ begin
   {$ENDIF}
   {$IF DEFINED(DARWIN)}
   FDarwinFSWatcher.removePath(FOSWatchers[Index].WatchPath);
+  {$ENDIF}
+  {$IFDEF LINUX}
+  // TFPSList.Delete reduces Count before invoking the destructor. Check
+  // for other owners while all entries are still visible.
+  FOSWatchers[Index].DestroyHandle;
   {$ENDIF}
   FOSWatchers.Delete(Index);
 end;
@@ -1610,7 +1639,7 @@ begin
   if wfAttributesChange in FWatchFilter then
     hNotifyFilter := hNotifyFilter or IN_ATTRIB or IN_MODIFY;
 
-  FHandle := fpinotify_add_watch(FNotifyHandle, FWatchPath, hNotifyFilter);
+  FHandle := fpinotify_add_watch(FNotifyHandle, FWatchPath, hNotifyFilter or IN_MASK_ADD);
   if FHandle < 0 then
   begin
     FHandle := feInvalidHandle;
@@ -1661,6 +1690,20 @@ begin
 end;
 {$ENDIF}
 
+{$IFDEF LINUX}
+// Called with FWatcherLock held when removing a path or updating its filter.
+// inotify_add_watch returns the same descriptor for aliases of one inode.
+procedure TFileSystemWatcherImpl.ReleaseWatchDescriptor(Watch: TOSWatch);
+var
+  i: Integer;
+begin
+  for i := 0 to FOSWatchers.Count - 1 do
+    if (FOSWatchers[i] <> Watch) and (FOSWatchers[i].Handle = Watch.Handle) then
+      Exit;
+  fpinotify_rm_watch(FNotifyHandle, Watch.Handle);
+end;
+{$ENDIF}
+
 procedure TOSWatch.DestroyHandle;
 {$IF DEFINED(MSWINDOWS)}
 var
@@ -1673,7 +1716,10 @@ begin
   if FHandle <> feInvalidHandle then
   begin
     {$IF DEFINED(LINUX)}
-    fpinotify_rm_watch(FNotifyHandle, FHandle);
+    // On shutdown the inotify instance is already closed.
+    if Assigned(FileSystemWatcher) then
+      FileSystemWatcher.ReleaseWatchDescriptor(Self);
+    FHandle := feInvalidHandle;
     {$ENDIF}
     {$IF DEFINED(BSD)}
     FileClose(FHandle);
